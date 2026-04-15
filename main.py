@@ -12,6 +12,10 @@ except ImportError:
     _sp.check_call([sys.executable, "-m", "pip", "install", "openpyxl"])
     import openpyxl
 
+SEP_COL = "구분자"
+ROW_BG_NORMAL   = "white"
+ROW_BG_SELECTED = "#cce4ff"
+
 
 class CSVMergerApp:
     def __init__(self, root):
@@ -19,8 +23,10 @@ class CSVMergerApp:
         self.root.title("CSV 병합기")
         self.root.resizable(False, False)
 
-        self.files = []          # 파일 경로 목록
-        self.base_headers = []   # 기준 헤더 (첫 번째 파일 기준)
+        # files: [{"path": str, "sep_var": StringVar, "frame": Frame}]
+        self.files = []
+        self.base_headers = []
+        self.selected_idx = None
 
         self._build_ui()
 
@@ -34,31 +40,48 @@ class CSVMergerApp:
         list_frame = tk.LabelFrame(self.root, text="CSV 파일 목록", font=("맑은 고딕", 10, "bold"))
         list_frame.grid(row=0, column=0, columnspan=2, sticky="nsew", **pad)
 
-        self.listbox = tk.Listbox(list_frame, width=60, height=10, selectmode=tk.SINGLE,
-                                  font=("Consolas", 9))
-        self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(4, 0), pady=4)
+        # 컬럼 헤더 행
+        col_header = tk.Frame(list_frame, bg="#d0d0d0")
+        col_header.pack(fill=tk.X, padx=4, pady=(4, 0))
+        tk.Label(col_header, text="파일명", bg="#d0d0d0", anchor="w",
+                 font=("맑은 고딕", 9, "bold"), width=45).pack(side=tk.LEFT, padx=(4, 0))
+        tk.Label(col_header, text="구분자", bg="#d0d0d0", anchor="w",
+                 font=("맑은 고딕", 9, "bold"), width=14).pack(side=tk.LEFT, padx=(4, 4))
 
-        scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.listbox.yview)
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 4), pady=4)
-        self.listbox.config(yscrollcommand=scrollbar.set)
+        # Canvas + Scrollbar
+        canvas_wrap = tk.Frame(list_frame)
+        canvas_wrap.pack(fill=tk.BOTH, expand=True, padx=4, pady=(0, 4))
+
+        self.canvas = tk.Canvas(canvas_wrap, height=200, bg=ROW_BG_NORMAL, highlightthickness=0)
+        sb = ttk.Scrollbar(canvas_wrap, orient=tk.VERTICAL, command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        self.rows_frame = tk.Frame(self.canvas, bg=ROW_BG_NORMAL)
+        self._canvas_win = self.canvas.create_window((0, 0), window=self.rows_frame, anchor="nw")
+
+        self.rows_frame.bind("<Configure>", self._on_rows_configure)
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
 
         # ── 버튼 행 ──
         btn_frame = tk.Frame(self.root)
         btn_frame.grid(row=1, column=0, columnspan=2, pady=(0, 4))
 
-        tk.Button(btn_frame, text="파일 추가", width=10, command=self._add_files).pack(side=tk.LEFT, padx=4)
-        tk.Button(btn_frame, text="파일 제거", width=10, command=self._remove_file).pack(side=tk.LEFT, padx=4)
-        tk.Button(btn_frame, text="▲ 위로",   width=10, command=self._move_up).pack(side=tk.LEFT, padx=4)
-        tk.Button(btn_frame, text="▼ 아래로", width=10, command=self._move_down).pack(side=tk.LEFT, padx=4)
+        tk.Button(btn_frame, text="파일 추가",   width=10, command=self._add_files).pack(side=tk.LEFT, padx=4)
+        tk.Button(btn_frame, text="파일 제거",   width=10, command=self._remove_file).pack(side=tk.LEFT, padx=4)
+        tk.Button(btn_frame, text="▲ 위로",      width=10, command=self._move_up).pack(side=tk.LEFT, padx=4)
+        tk.Button(btn_frame, text="▼ 아래로",    width=10, command=self._move_down).pack(side=tk.LEFT, padx=4)
         tk.Button(btn_frame, text="전체 초기화", width=10, command=self._clear_all).pack(side=tk.LEFT, padx=4)
 
         # ── 기준 헤더 표시 ──
-        header_frame = tk.LabelFrame(self.root, text="기준 헤더 (첫 번째 파일 기준)", font=("맑은 고딕", 9))
+        header_frame = tk.LabelFrame(self.root, text="기준 헤더 (첫 번째 파일 기준, 구분자 열 자동 추가)",
+                                     font=("맑은 고딕", 9))
         header_frame.grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=2)
 
         self.header_label = tk.Label(header_frame, text="(아직 파일이 없습니다)",
                                      font=("Consolas", 8), fg="gray", anchor="w",
-                                     wraplength=480, justify=tk.LEFT)
+                                     wraplength=500, justify=tk.LEFT)
         self.header_label.pack(fill=tk.X, padx=6, pady=4)
 
         # ── 저장 경로 ──
@@ -80,18 +103,73 @@ class CSVMergerApp:
                        variable=self.auto_open_var).pack(side=tk.LEFT)
 
         # ── 병합 실행 버튼 ──
-        self.merge_btn = tk.Button(self.root, text="병합 실행", width=16, height=2,
-                                   bg="#4a90d9", fg="white", font=("맑은 고딕", 10, "bold"),
-                                   command=self._merge)
-        self.merge_btn.grid(row=5, column=0, columnspan=2, pady=8)
+        tk.Button(self.root, text="병합 실행", width=16, height=2,
+                  bg="#4a90d9", fg="white", font=("맑은 고딕", 10, "bold"),
+                  command=self._merge).grid(row=5, column=0, columnspan=2, pady=8)
 
         # ── 상태 메시지 ──
         self.status_var = tk.StringVar(value="파일을 추가한 후 병합을 실행하세요.")
         tk.Label(self.root, textvariable=self.status_var, font=("맑은 고딕", 9),
                  fg="#555", anchor="w").grid(row=6, column=0, columnspan=2,
-                                              sticky="ew", padx=8, pady=(0, 8))
+                                             sticky="ew", padx=8, pady=(0, 8))
 
         self.root.columnconfigure(0, weight=1)
+
+    def _on_rows_configure(self, _event=None):
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    def _on_canvas_configure(self, event):
+        self.canvas.itemconfig(self._canvas_win, width=event.width)
+
+    # ──────────────────────────────────────────
+    # 행 렌더링
+    # ──────────────────────────────────────────
+    def _render_row(self, idx):
+        """idx번째 파일에 대응하는 행 위젯을 생성하고 files에 저장."""
+        entry = self.files[idx]
+        bg = ROW_BG_SELECTED if idx == self.selected_idx else ROW_BG_NORMAL
+
+        row_frame = tk.Frame(self.rows_frame, bg=bg, pady=2)
+        row_frame.pack(fill=tk.X)
+
+        name_lbl = tk.Label(row_frame, text=os.path.basename(entry["path"]),
+                             bg=bg, anchor="w", width=45, font=("Consolas", 9),
+                             cursor="arrow")
+        name_lbl.pack(side=tk.LEFT, padx=(4, 0))
+
+        sep_entry = tk.Entry(row_frame, textvariable=entry["sep_var"],
+                             width=14, font=("맑은 고딕", 9))
+        sep_entry.pack(side=tk.LEFT, padx=4)
+
+        # 클릭 시 해당 행 선택
+        for widget in (row_frame, name_lbl):
+            widget.bind("<Button-1>", lambda _e, i=idx: self._select(i))
+
+        entry["frame"] = row_frame
+        entry["name_lbl"] = name_lbl
+
+    def _rebuild_rows(self):
+        """rows_frame 전체를 다시 그린다."""
+        for widget in self.rows_frame.winfo_children():
+            widget.destroy()
+        for i in range(len(self.files)):
+            self.files[i]["frame"] = None
+            self._render_row(i)
+
+    def _select(self, idx):
+        if self.selected_idx == idx:
+            return
+        # 이전 선택 해제
+        if self.selected_idx is not None and self.selected_idx < len(self.files):
+            prev = self.files[self.selected_idx]
+            if prev.get("frame"):
+                prev["frame"].config(bg=ROW_BG_NORMAL)
+                prev["name_lbl"].config(bg=ROW_BG_NORMAL)
+        self.selected_idx = idx
+        entry = self.files[idx]
+        if entry.get("frame"):
+            entry["frame"].config(bg=ROW_BG_SELECTED)
+            entry["name_lbl"].config(bg=ROW_BG_SELECTED)
 
     # ──────────────────────────────────────────
     # 파일 관련 동작
@@ -104,13 +182,13 @@ class CSVMergerApp:
         if not paths:
             return
 
+        existing_paths = {f["path"] for f in self.files}
         added = 0
         for path in paths:
-            if path in self.files:
-                continue  # 중복 파일 무시
+            if path in existing_paths:
+                continue
 
             if not self.base_headers:
-                # 첫 번째 파일 → 기준 헤더 설정
                 headers = self._read_headers(path)
                 if headers is None:
                     messagebox.showerror("오류", f"헤더를 읽을 수 없습니다:\n{path}")
@@ -118,53 +196,52 @@ class CSVMergerApp:
                 self.base_headers = headers
                 self._update_header_label()
 
-            self.files.append(path)
-            self.listbox.insert(tk.END, os.path.basename(path))
+            self.files.append({"path": path, "sep_var": tk.StringVar(), "frame": None})
+            self._render_row(len(self.files) - 1)
             added += 1
 
         if added:
             self._set_status(f"{added}개 파일 추가됨. 총 {len(self.files)}개.")
 
     def _remove_file(self):
-        sel = self.listbox.curselection()
-        if not sel:
+        if self.selected_idx is None:
+            messagebox.showinfo("안내", "제거할 파일을 먼저 클릭해서 선택하세요.")
             return
-        idx = sel[0]
+        idx = self.selected_idx
         self.files.pop(idx)
-        self.listbox.delete(idx)
+        self.selected_idx = None
 
         if not self.files:
             self.base_headers = []
             self._update_header_label()
+        elif idx >= len(self.files):
+            self.selected_idx = len(self.files) - 1
 
+        self._rebuild_rows()
         self._set_status(f"파일 제거됨. 총 {len(self.files)}개.")
 
     def _move_up(self):
-        sel = self.listbox.curselection()
-        if not sel or sel[0] == 0:
+        if self.selected_idx is None or self.selected_idx == 0:
             return
-        idx = sel[0]
+        idx = self.selected_idx
         self.files[idx - 1], self.files[idx] = self.files[idx], self.files[idx - 1]
-        name = self.listbox.get(idx)
-        self.listbox.delete(idx)
-        self.listbox.insert(idx - 1, name)
-        self.listbox.selection_set(idx - 1)
+        self.selected_idx = idx - 1
+        self._rebuild_rows()
 
     def _move_down(self):
-        sel = self.listbox.curselection()
-        if not sel or sel[0] == len(self.files) - 1:
+        if self.selected_idx is None or self.selected_idx == len(self.files) - 1:
             return
-        idx = sel[0]
+        idx = self.selected_idx
         self.files[idx], self.files[idx + 1] = self.files[idx + 1], self.files[idx]
-        name = self.listbox.get(idx)
-        self.listbox.delete(idx)
-        self.listbox.insert(idx + 1, name)
-        self.listbox.selection_set(idx + 1)
+        self.selected_idx = idx + 1
+        self._rebuild_rows()
 
     def _clear_all(self):
         self.files.clear()
-        self.listbox.delete(0, tk.END)
+        self.selected_idx = None
         self.base_headers = []
+        for widget in self.rows_frame.winfo_children():
+            widget.destroy()
         self._update_header_label()
         self._set_status("초기화되었습니다.")
 
@@ -192,10 +269,10 @@ class CSVMergerApp:
 
         # 헤더 검증
         mismatched = []
-        for path in self.files:
-            headers = self._read_headers(path)
+        for f in self.files:
+            headers = self._read_headers(f["path"])
             if headers != self.base_headers:
-                mismatched.append(os.path.basename(path))
+                mismatched.append(os.path.basename(f["path"]))
 
         if mismatched:
             files_str = "\n".join(f"  • {f}" for f in mismatched)
@@ -211,15 +288,16 @@ class CSVMergerApp:
             ws = wb.active
             ws.title = "병합 결과"
 
-            # 헤더 행 작성
-            ws.append(self.base_headers)
+            # 헤더: 기준 헤더 + 구분자 열
+            ws.append(self.base_headers + [SEP_COL])
 
             total_rows = 0
-            for path in self.files:
-                with open(path, newline="", encoding="utf-8") as f:
-                    reader = csv.DictReader(f)
+            for f in self.files:
+                sep_value = f["sep_var"].get()
+                with open(f["path"], newline="", encoding="utf-8") as fp:
+                    reader = csv.DictReader(fp)
                     for row in reader:
-                        ws.append([row.get(h, "") for h in self.base_headers])
+                        ws.append([row.get(h, "") for h in self.base_headers] + [sep_value])
                         total_rows += 1
 
             wb.save(save_path)
@@ -247,8 +325,8 @@ class CSVMergerApp:
 
     def _update_header_label(self):
         if self.base_headers:
-            text = ", ".join(self.base_headers)
-            self.header_label.config(text=text, fg="#222")
+            cols = self.base_headers + [SEP_COL]
+            self.header_label.config(text=", ".join(cols), fg="#222")
         else:
             self.header_label.config(text="(아직 파일이 없습니다)", fg="gray")
 
